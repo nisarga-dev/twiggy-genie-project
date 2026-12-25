@@ -126,9 +126,12 @@ GROQ_TOOLS = [
 
 def _run_tool(db: Session, user: User, name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "search_restaurants":
-        return {"restaurants": svc_search_restaurants(db, user, **args)}
+        rows = svc_search_restaurants(db, user, **args)
+        return {"restaurants": rows[:8]}
     if name == "get_menu":
-        return svc_get_menu(db, user, **args)
+        data = svc_get_menu(db, user, **args)
+        data["dishes"] = data.get("dishes", [])[:12]
+        return data
     if name == "add_to_cart":
         return svc_add_to_cart(db, user, **args)
     if name == "view_cart":
@@ -166,7 +169,7 @@ def stream_genie_turn(
         "If subtotal > 2000, explicitly ask for re-confirmation."
     )
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-    for h in history[-10:]:
+    for h in history[-4:]:
         messages.append({"role": h["role"], "content": h["content"]})
     messages.append({"role": "user", "content": message})
 
@@ -178,18 +181,36 @@ def stream_genie_turn(
         "yes, place order",
     }
 
+    wrote_message = False
     for _ in range(6):
-        resp = client.chat.completions.create(
-            model=os.getenv("GROQ_MODEL", "llama-3.1-8b-instant"),
-            messages=messages,
-            tools=GROQ_TOOLS,
-            tool_choice="auto",
-            temperature=0.2,
-        )
+        models_to_try = [
+            os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
+            "openai/gpt-oss-20b",
+        ]
+        resp = None
+        last_err = None
+        for model_name in models_to_try:
+            try:
+                resp = client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    tools=GROQ_TOOLS,
+                    tool_choice="auto",
+                    temperature=0.2,
+                )
+                break
+            except Exception as exc:
+                last_err = exc
+                continue
+        if resp is None:
+            yield f"data: {json.dumps({'type': 'error', 'message': str(last_err)})}\n\n"
+            break
+
         msg = resp.choices[0].message
         tool_calls = msg.tool_calls or []
         if not tool_calls:
             final_text = msg.content or ""
+            wrote_message = True
             yield f"data: {json.dumps({'type': 'message', 'content': final_text})}\n\n"
             break
 
@@ -211,7 +232,8 @@ def stream_genie_turn(
 
         for tc in tool_calls:
             name = tc.function.name
-            args = json.loads(tc.function.arguments or "{}")
+            raw_args = json.loads(tc.function.arguments or "{}")
+            args = {k: v for k, v in raw_args.items() if v is not None}
             yield f"data: {json.dumps({'type': 'tool_call', 'name': name, 'args': args})}\n\n"
 
             if name == "place_order" and not user_confirmed:
@@ -231,4 +253,6 @@ def stream_genie_turn(
                 "content": json.dumps(result),
             })
 
+    if not wrote_message:
+        yield f"data: {json.dumps({'type': 'message', 'content': 'I checked the available restaurants, but could not find an exact match for that dish right now. Would you like to try a different cuisine or dish?'})}\n\n"
     yield f"data: {json.dumps({'type': 'done'})}\n\n"
